@@ -1,6 +1,6 @@
 /*
  * Cryptomator for Copyparty
- * Build: 2026-12-18.2
+ * Build: 2026-12-18.3
  *
  * 1. Serve this file at /cryptomator.js. Protect it from user writes.
  * 2. Add --js-browser=/cryptomator.js to your Copyparty command
@@ -33,6 +33,10 @@
     if(!globalThis.caches) return;
     const cache=await caches.open(catalog);
     await cache.put(path,new Response('1'));
+  };
+  globalThis.cmForget=async (path,persistent=false)=>{
+    roots.delete(path);
+    if(persistent && globalThis.caches) await (await caches.open(catalog)).delete(path);
   };
   globalThis.cmLoad=async ()=>{
     if(!globalThis.caches) return;
@@ -151,6 +155,22 @@ if(typeof ServiceWorkerGlobalScope!=='undefined' && self instanceof ServiceWorke
         if(dest && cmRoot(new URL(dest,location.origin).pathname)) return fail('Cross-volume move is disabled',403);
       }
       return fetch(req);
+    }
+    // The parent listing owns the physical vault directory. Never forward a
+    // request for a decrypted child or a batch of plaintext paths.
+    if(req.method==='POST' && url.search==='?delete' && !req.body &&
+       (url.pathname===root || url.pathname===root.slice(0,-1))) {
+      const res=await fetch(req,{redirect:'error',referrerPolicy:'no-referrer'});
+      if(res.status!==200 || (await res.clone().text()).includes('deleted 0 files (and 0')) return res;
+      // A recursive delete can be partial. Keep routing protected until
+      // Copyparty confirms the physical directory is gone.
+      const after=await fetch(root+'?ls',{cache:'no-store',redirect:'error',referrerPolicy:'no-referrer'});
+      await after.body?.cancel();
+      if(after.status!==404) return fail('Could not confirm folder removal. Refresh the parent folder.',409);
+      await cmForget(root,true);
+      for(const tab of await self.clients.matchAll({type:'window'}))
+        tab.postMessage({type:'cm-removed',root});
+      return res;
     }
     // Grid mode eagerly loads icons for every folder on the current page.
     // A directory thumbnail never needs keys or access to its contents.
@@ -1662,6 +1682,7 @@ if(typeof window==='undefined') return;
   let bootRoot;
   const sessions = new Map();
   const opening = new Map();
+  const vaultControllers = new Map();
   const controller = new AbortController();
   const {signal} = controller;
   const policy=document.createElement('meta');
@@ -1721,12 +1742,13 @@ if(typeof window==='undefined') return;
       modal.confirm(msg+'<input type="password" id="modali" data-cm-password autocomplete="off" autofocus>',finish,()=>finish(null));
     });
   }
-  async function unlock(root) {
+  async function unlock(root,signal) {
     await dom;
     const api=CmCrypto.client(root,signal,raw);
     let error='';
     for (;;) {
       const pass=await password(root,error);
+      signal.throwIfAborted();
       if (pass===null) throw new DOMException('Canceled','AbortError');
       try {
         const keys=await api.open(pass);
@@ -1750,19 +1772,44 @@ if(typeof window==='undefined') return;
   function open(root) {
     signal.throwIfAborted();
     if(sessions.has(root)) return sessions.get(root);
-    if(!opening.has(root)) opening.set(root,unlock(root).then(fs=>{
-      signal.throwIfAborted();
-      sessions.set(root,fs);
-      tick();
-      return fs;
-    }).finally(()=>opening.delete(root)));
+    if(!opening.has(root)) {
+      const vault=new AbortController();
+      vaultControllers.set(root,vault);
+      const active=AbortSignal.any([signal,vault.signal]);
+      opening.set(root,unlock(root,active).then(fs=>{
+        active.throwIfAborted();
+        sessions.set(root,fs);
+        tick();
+        return fs;
+      }).finally(()=>{
+        if(vaultControllers.get(root)!==vault) return;
+        opening.delete(root);
+        if(!sessions.has(root)) vaultControllers.delete(root);
+      }));
+    }
     return opening.get(root);
   }
 
   async function serve(e) {
     const req=e.data;
     const port=e.ports[0];
-    if(req?.type!=='cm-request'||!port || e.source?.scriptURL!==workerURL) return;
+    if(e.source?.scriptURL!==workerURL) return;
+    if(req?.type==='cm-removed') {
+      const root=req.root;
+      const inside=cmRoot(location.pathname)===root;
+      await cmForget(root);
+      vaultControllers.get(root)?.abort();
+      vaultControllers.delete(root);
+      opening.delete(root);
+      sessions.delete(root);
+      if(!sessions.size) {
+        clearTimeout(timer);
+        byId('cm-lock')?.remove();
+      }
+      if(inside) location.replace(root.slice(0,root.lastIndexOf('/',root.length-2)+1));
+      return;
+    }
+    if(req?.type!=='cm-request'||!port) return;
     try {
       const url=new URL(req.url);
       if(!cmRoot(url.pathname)) await cmLoad();
